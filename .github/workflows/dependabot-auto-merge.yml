@@ -1,8 +1,6 @@
-# Auto-merge Dependabot minor/patch PRs once checks pass.
-# Requires: repo allow_auto_merge=true; add Dependabot Integration 29110
-# as a ruleset bypass (pull_request) if reviews are required.
-# Private repos on GitHub Free have no branch protection, so GitHub refuses
-# auto-merge there. The fallback waits for the PR's other checks and merges directly.
+# Merge Dependabot minor/patch PRs once every other check on the PR has passed.
+# It does not use GitHub auto-merge: without required checks, `gh pr merge --auto` merges at once.
+# If reviews are required by a ruleset, add Dependabot Integration 29110 as a bypass (pull_request).
 
 name: Dependabot auto-merge
 
@@ -13,6 +11,7 @@ permissions:
   contents: write
   pull-requests: write
   checks: read
+  actions: read
 
 jobs:
   dependabot:
@@ -28,21 +27,17 @@ jobs:
       - name: Merge minor and patch updates
         if: contains(fromJSON('["version-update:semver-minor","version-update:semver-patch"]'), steps.metadata.outputs.update-type)
         run: |
-          if gh pr merge --auto --squash "$PR_URL" 2> merge-error.txt; then
-            exit 0
-          fi
-          cat merge-error.txt
-          if ! grep -qE "Protected branch rules not configured|Auto merge is not allowed" merge-error.txt; then
-            exit 1
-          fi
-
-          echo "Auto-merge unavailable without branch protection. Waiting for other checks."
           sleep 30
           for attempt in $(seq 1 40); do
-            buckets=$(gh pr checks "$PR_URL" --json bucket,workflow \
-              --jq "[.[] | select(.workflow != \"$WORKFLOW_NAME\") | .bucket] | unique | join(\" \")" || true)
-            case " $buckets " in
-              *" fail "*|*" cancel "*) echo "Other checks failed ($buckets). Not merging."; exit 1 ;;
+            # The "ok" prefix proves the checks were read. gh also exits non-zero while checks are pending.
+            result=$(gh pr checks "$PR_URL" --json bucket,workflow \
+              --jq "\"ok \" + ([.[] | select(.workflow != \"$WORKFLOW_NAME\") | .bucket] | unique | join(\" \"))" || true)
+            case "$result" in
+              "ok "*) ;;
+              *) echo "Could not read the PR's checks. Not merging."; exit 1 ;;
+            esac
+            case " ${result#ok } " in
+              *" fail "*|*" cancel "*) echo "Other checks failed ($result). Not merging."; exit 1 ;;
               *" pending "*) sleep 30 ;;
               *) gh pr merge --squash "$PR_URL"; exit 0 ;;
             esac

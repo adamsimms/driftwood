@@ -1,0 +1,55 @@
+# Auto-merge Dependabot minor/patch PRs once checks pass.
+# Requires: repo allow_auto_merge=true; add Dependabot Integration 29110
+# as a ruleset bypass (pull_request) if reviews are required.
+# Private repos on GitHub Free have no branch protection, so GitHub refuses
+# auto-merge there. The fallback waits for the PR's other checks and merges directly.
+
+name: Dependabot auto-merge
+
+on:
+  pull_request:
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+
+jobs:
+  dependabot:
+    runs-on: ubuntu-latest
+    if: github.actor == 'dependabot[bot]'
+    steps:
+      - name: Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@v2
+        with:
+          github-token: "${{ secrets.GITHUB_TOKEN }}"
+
+      - name: Merge minor and patch updates
+        if: contains(fromJSON('["version-update:semver-minor","version-update:semver-patch"]'), steps.metadata.outputs.update-type)
+        run: |
+          if gh pr merge --auto --squash "$PR_URL" 2> merge-error.txt; then
+            exit 0
+          fi
+          cat merge-error.txt
+          if ! grep -qE "Protected branch rules not configured|Auto merge is not allowed" merge-error.txt; then
+            exit 1
+          fi
+
+          echo "Auto-merge unavailable without branch protection. Waiting for other checks."
+          sleep 30
+          for attempt in $(seq 1 40); do
+            buckets=$(gh pr checks "$PR_URL" --json bucket,workflow \
+              --jq "[.[] | select(.workflow != \"$WORKFLOW_NAME\") | .bucket] | unique | join(\" \")" || true)
+            case " $buckets " in
+              *" fail "*|*" cancel "*) echo "Other checks failed ($buckets). Not merging."; exit 1 ;;
+              *" pending "*) sleep 30 ;;
+              *) gh pr merge --squash "$PR_URL"; exit 0 ;;
+            esac
+          done
+          echo "Timed out waiting for other checks. Not merging."
+          exit 1
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WORKFLOW_NAME: ${{ github.workflow }}
